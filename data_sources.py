@@ -20,12 +20,21 @@ from __future__ import annotations
 
 import os
 import shutil
+import time
+import urllib.error
 import urllib.request
 
 OBP_BASE = (
     "https://raw.githubusercontent.com/drivelineresearch/openbiomechanics/"
     "main/baseball_pitching/data"
 )
+
+# raw.githubusercontent.com rate-limits anonymous traffic (HTTP 429); retry
+# transient failures with backoff instead of letting them crash the caller.
+_RETRYABLE_STATUSES = {429, 500, 502, 503, 504}
+_MAX_RETRIES = 5
+_BACKOFF_BASE = 2.0  # seconds; doubles each retry (1, 2, 4, 8, 16 ... capped)
+_BACKOFF_CAP = 30.0
 
 # Env vars (read lazily so they can be set before any fetch).
 ENV_HF_DATASET = "OBP_HF_DATASET"
@@ -62,6 +71,39 @@ def _from_hf(rel: str, local: str) -> str | None:
     return local
 
 
+def _urlretrieve_with_retry(url: str, local: str) -> None:
+    """Download ``url`` to ``local``, retrying transient errors with backoff.
+
+    Retries HTTP 429/5xx and network errors up to ``_MAX_RETRIES`` times,
+    honoring a numeric ``Retry-After`` header when the server sends one.
+    Downloads to a temp file first so a failed attempt never leaves a
+    truncated file behind at ``local``.
+    """
+    req = urllib.request.Request(url, headers={"User-Agent": "driveline-pitching/1.0"})
+    tmp = f"{local}.part"
+    for attempt in range(_MAX_RETRIES + 1):
+        try:
+            with urllib.request.urlopen(req) as resp, open(tmp, "wb") as f:
+                shutil.copyfileobj(resp, f)
+            os.replace(tmp, local)
+            return
+        except (urllib.error.HTTPError, urllib.error.URLError) as exc:
+            status = getattr(exc, "code", None)
+            retryable = status in _RETRYABLE_STATUSES or isinstance(
+                exc, urllib.error.URLError
+            ) and not isinstance(exc, urllib.error.HTTPError)
+            if not retryable or attempt == _MAX_RETRIES:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+                raise
+            retry_after = None
+            headers = getattr(exc, "headers", None)
+            if headers and headers.get("Retry-After", "").isdigit():
+                retry_after = float(headers["Retry-After"])
+            delay = retry_after or min(_BACKOFF_BASE * (2 ** attempt), _BACKOFF_CAP)
+            time.sleep(delay)
+
+
 def get(rel: str, local_name: str | None = None, dest_dir: str | None = None) -> str:
     """Return a local path to the data file ``rel`` (download + cache on miss).
 
@@ -86,7 +128,7 @@ def get(rel: str, local_name: str | None = None, dest_dir: str | None = None) ->
     if _from_hf(rel, local):
         return local
 
-    urllib.request.urlretrieve(f"{OBP_BASE}/{rel}", local)
+    _urlretrieve_with_retry(f"{OBP_BASE}/{rel}", local)
     return local
 
 
