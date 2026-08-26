@@ -786,14 +786,71 @@ function showTab(id) {{
   }});
   document.getElementById('pickerbar').style.display =
     (id==='live' || id==='work' || id==='eff') ? 'block' : 'none';
-  window.dispatchEvent(new Event('resize'));
+  syncPlots();
 }}
 function pickPitch(sp) {{
   document.querySelectorAll('.pitch-panel').forEach(function(p) {{
     p.style.display = (p.dataset.sp === sp) ? 'block' : 'none';
   }});
-  window.dispatchEvent(new Event('resize'));
+  syncPlots();
 }}
+
+/* Plotly does not resize a plot that was laid out while its tab was hidden,
+   and an animation left running in a hidden panel burns frames nobody sees.
+   Both are handled here: the animation on screen plays at the rate its own
+   Play button specifies, hidden ones are stopped, and anything newly visible
+   is resized. */
+function graphDivs() {{
+  return Array.prototype.slice.call(document.querySelectorAll('.plotly-graph-div'));
+}}
+function onScreen(gd) {{ return !!(gd && gd.getClientRects().length); }}
+function hasFrames(gd) {{
+  return !!(gd._transitionData && gd._transitionData._frames &&
+            gd._transitionData._frames.length);
+}}
+function frameMs(gd) {{
+  try {{
+    var menus = gd._fullLayout.updatemenus || [];
+    for (var i = 0; i < menus.length; i++) {{
+      var buttons = menus[i].buttons || [];
+      for (var j = 0; j < buttons.length; j++) {{
+        var args = buttons[j].args;
+        if (buttons[j].method === 'animate' && args && args[0] === null &&
+            args[1] && args[1].frame && args[1].frame.duration) {{
+          return args[1].frame.duration;
+        }}
+      }}
+    }}
+  }} catch (err) {{}}
+  return 40;
+}}
+var PLAYING = {{}};
+function syncPlots() {{
+  if (!window.Plotly) return;
+  graphDivs().forEach(function (gd) {{
+    if (!gd._fullLayout) return;
+    var visible = onScreen(gd);
+    if (visible) Plotly.Plots.resize(gd);
+    if (!hasFrames(gd)) return;
+    if (visible && !PLAYING[gd.id]) {{
+      PLAYING[gd.id] = true;
+      /* an animate() interrupted by the next one rejects with undefined,
+         which is expected here and not worth a console error */
+      Plotly.animate(gd, null, {{ frame: {{ duration: frameMs(gd), redraw: true }},
+                                 transition: {{ duration: 0 }}, mode: 'immediate' }})
+            .catch(function () {{}});
+    }} else if (!visible && PLAYING[gd.id]) {{
+      PLAYING[gd.id] = false;
+      Plotly.animate(gd, [null], {{ frame: {{ duration: 0, redraw: false }},
+                                   mode: 'immediate' }})
+            .catch(function () {{}});
+    }}
+  }});
+}}
+/* the plots are drawn asynchronously, so sweep a few times after load */
+function startPlots() {{ [0, 400, 1200, 2500].forEach(function (ms) {{ setTimeout(syncPlots, ms); }}); }}
+if (document.readyState === 'complete') startPlots();
+else window.addEventListener('load', startPlots);
 </script>
 </body></html>
 """
@@ -871,7 +928,12 @@ def build_html(pitches=None, trained=None, step=4, top_n=18,
     def emit(fig, div_id):
         inc = (True if offline else "cdn") if state["first"] else False
         state["first"] = False
-        return fig.to_html(full_html=False, include_plotlyjs=inc, div_id=div_id)
+        # auto_play=False: plotly.py's own auto-play starts every animation on
+        # the page at once, hidden panels included, and at Plotly's default
+        # 500 ms per frame rather than the delivery's real-time rate. The page
+        # script plays the visible one at its own rate instead.
+        return fig.to_html(full_html=False, include_plotlyjs=inc,
+                           div_id=div_id, auto_play=False)
 
     live_panels, work_panels, eff_panels, options = [], [], [], []
     for n, sp in enumerate(pitches):
